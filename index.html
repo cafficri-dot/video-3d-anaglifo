@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Video in 3D rosso-ciano</title>
+<!-- La pagina può collegarsi solo a questi siti, da cui scarica librerie e modello. Il video non viene inviato. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' blob: https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; form-action 'none'; base-uri 'none'">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#191516);--ink:light-dark(#1b1516,#f7f1f0);--soft:light-dark(#f3eeed,#2a2324);--mute:light-dark(#655b5c,#b9adad);--red:#e3262e;--cyan:#00b9c6;--card:light-dark(#fff,#f1eae6)}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif}
+main,footer{max-width:1120px;margin:auto;padding:0 20px}
+h1{font-size:clamp(32px,6vw,52px);line-height:1.05;letter-spacing:-.025em;margin:36px 0 10px;font-weight:750;text-wrap:balance}
+h2{font-size:22px;margin:0 0 4px}p{margin:0 0 14px;max-width:62ch}
+.mute{color:var(--mute)}small,.mute{font-size:15px}
+#drop{display:block;margin:26px 0 34px;padding:26px 20px 30px;border:2px dashed var(--mute);border-radius:22px;background:var(--soft);text-align:center;cursor:pointer}
+#drop.over{border:2px solid var(--cyan)}#drop:focus-within{outline:3px solid var(--cyan);outline-offset:3px}
+#drop svg{width:min(100%,620px);display:block;margin:0 auto 16px}
+#file{position:absolute;opacity:0;width:1px;height:1px}
+.btn,button{font:inherit;font-weight:650;min-height:46px;padding:10px 22px;border-radius:12px;border:0;background:var(--ink);color:var(--bg);cursor:pointer;display:inline-block;text-decoration:none}
+button.alt{background:none;color:inherit;box-shadow:inset 0 0 0 1.5px var(--mute)}button:disabled{opacity:.45;cursor:default}
+:is(button,a,input):focus-visible{outline:3px solid var(--cyan);outline-offset:2px}
+#work{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:32px;margin:26px 0 40px;align-items:start}
+#stage{background:var(--soft);border-radius:18px;padding:14px;text-align:center}
+#stage canvas,#stage video{max-width:100%;max-height:70vh;border-radius:8px;display:inline-block;vertical-align:top}
+fieldset{border:0;padding:0;margin:0 0 22px}legend,.lab{font-weight:650;padding:0;margin-bottom:8px;display:block}
+.seg{display:flex;border-radius:12px;background:var(--soft);padding:4px}
+.seg label{flex:1;text-align:center;padding:9px 4px;border-radius:9px;cursor:pointer}.seg input{position:absolute;opacity:0}
+.seg label:has(:checked){background:var(--ink);color:var(--bg)}.seg label:has(:focus-visible){outline:3px solid var(--cyan)}
+input[type=range]{width:100%;height:44px;margin:0;accent-color:var(--red)}
+.check{display:flex;gap:10px;align-items:center;min-height:44px;margin-bottom:16px}.check input{width:20px;height:20px;accent-color:var(--red)}
+.row{display:flex;flex-wrap:wrap;gap:10px}
+progress{width:100%;height:14px;appearance:none;border:0;border-radius:9px;overflow:hidden;background:var(--soft)}
+progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress-value{background:var(--red)}progress::-moz-progress-bar{background:var(--red)}
+#status{min-height:26px;margin:16px 0 8px;font-variant-numeric:tabular-nums}
+#err{background:var(--red);color:#fff;padding:14px 18px;border-radius:12px;margin:20px 0;max-width:none}
+footer{padding-block:22px 40px;border-top:1px solid var(--soft)}
+@media(max-width:800px){#work{grid-template-columns:minmax(0,1fr);gap:22px}#stage canvas,#stage video{max-height:52vh}h1{margin-top:24px}}
+</style></head><body>
+<main>
+<h1>Trasforma un video in 3D per occhialini rosso-ciano</h1>
+<p>Il video viene convertito qui, sul tuo dispositivo. Non viene caricato da nessuna parte.</p>
+<p id="err" role="alert" hidden></p>
+
+<label id="drop"><input id="file" type="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.mkv">
+<svg viewBox="0 0 620 230" aria-hidden="true">
+<path d="M22 58 0 96l0 30 34 6zM598 58l22 38v30l-34 6z" fill="#cfc3bf"/>
+<path d="M44 34h532q24 0 24 24l-14 122q-3 24-27 24H398q-20 0-29-18l-26-48q-12-20-33-20t-33 20l-26 48q-9 18-29 18H61q-24 0-27-24L20 58q0-24 24-24z" fill="var(--card)" stroke="#cfc3bf" stroke-width="2"/>
+<path d="M78 66h164q14 0 13 14l-5 40-24 46q-5 9-16 9H88q-13 0-15-13L64 80q-1-14 14-14z" fill="#e3262e"/>
+<path d="M378 66h164q15 0 14 14l-9 82q-2 13-15 13H410q-11 0-16-9l-24-46-5-40q-1-14 13-14z" fill="#00b9c6"/>
+<path d="m73 162 46-50 22 24 30-40 46 77q-3 2-7 2H88q-13 0-15-13z" fill="#a9141b"/>
+<path d="m547 162-37-52-24 27-32-44-51 80q3 2 7 2h122q13 0 15-13z" fill="#008591"/>
+</svg>
+<span class="btn">Scegli un video</span><br><small class="mute">oppure trascinalo qui. MP4, MOV o WebM</small></label>
+
+<section id="work" hidden>
+<div id="stage"><canvas id="view"></canvas><video id="result" controls playsinline hidden></video></div>
+<div>
+<h2 id="name" style="overflow-wrap:anywhere"></h2><p class="mute" id="info"></p>
+<div id="controls">
+<fieldset><legend>Profondità</legend><div class="seg">
+<label><input type="radio" name="str" value=".014">Leggera</label><label><input type="radio" name="str" value=".024" checked>Media</label><label><input type="radio" name="str" value=".036">Forte</label></div></fieldset>
+<label class="lab" for="time">Fotogramma di prova: <span id="tlab"></span></label><input id="time" type="range" min="0" max="1" step="0.01" value="0.3">
+<label class="check"><input id="swap" type="checkbox"><span>I miei occhialini hanno il rosso a destra</span></label>
+<div class="row"><button id="go" disabled>Converti il video</button><button class="alt" id="rot">Ruota di 90°</button></div>
+</div>
+<p id="status" role="status"></p><progress id="bar" max="1" value="0" hidden></progress>
+<div class="row" style="margin-top:14px"><a class="btn" id="save" hidden>Scarica il video 3D</a><button class="alt" id="stop" hidden>Annulla</button><button class="alt" id="edit" hidden>Cambia regolazioni</button><button class="alt" id="other">Altro video</button></div>
+</div></section>
+</main>
+<footer class="mute"><p>Al primo uso la pagina scarica da jsDelivr e Hugging Face le librerie e il modello che stima la profondità. Il modello resta poi nella memoria del browser. Tieni aperta la scheda durante la conversione.</p>
+<p>Componenti: Depth Anything V2 Small (Apache 2.0), ONNX Runtime Web (MIT), Mediabunny (MPL 2.0).</p></footer>
+<script type="module" src="app.js"></script></body></html>
