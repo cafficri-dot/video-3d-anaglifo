@@ -12,6 +12,22 @@ let mb, ort, engine, enginePromise, clip, rotation = 0, preview, busy = false, s
 function status(text, p) { $('status').textContent = text; $('bar').hidden = p === undefined; if (p !== undefined) $('bar').value = p; }
 function fail(text) { $('err').textContent = text; $('err').hidden = !text; }
 
+/* ---------- accelerazione ---------- */
+const forceCpu = new URLSearchParams(location.search).has('cpu'); // ?cpu: prova senza scheda grafica
+const adapterReady = forceCpu ? Promise.resolve(null) : (navigator.gpu?.requestAdapter() ?? Promise.resolve(null)).catch(() => null);
+// Senza scheda grafica servono più core: il service worker li sblocca, con un solo ricaricamento iniziale.
+const coresReady = adapterReady.then(async a => {
+  if (a || self.crossOriginIsolated || !navigator.serviceWorker) return;
+  try {
+    if (sessionStorage.getItem('core')) return;
+    await navigator.serviceWorker.register('sw.js'); await navigator.serviceWorker.ready;
+    sessionStorage.setItem('core', '1');
+    if (!clip && !loadId) { location.reload(); await new Promise(() => {}); }
+  } catch (e) { console.warn('Un solo core disponibile:', e); }
+});
+const fast = () => document.querySelector('[name=mode]:checked').value === 'fast';
+let modeChosen = false;
+
 /* ---------- modello di profondità ---------- */
 async function getModel(name, size) {
   const url = MODEL + name;
@@ -32,21 +48,27 @@ async function getModel(name, size) {
   return out;
 }
 async function makeEngine() {
-  ort = await import(ORT + 'ort.webgpu.bundle.min.mjs');
-  ort.env.wasm.wasmPaths = ORT;
-  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
-  const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+  await coresReady;
+  const load = async (threads, tag = '') => { // un nuovo tag crea un motore da zero
+    ort = await import(ORT + 'ort.webgpu.bundle.min.mjs' + tag);
+    ort.env.wasm.wasmPaths = ORT; ort.env.wasm.numThreads = threads;
+  };
+  const cores = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+  await load(cores);
+  const adapter = await adapterReady;
   const tries = [];
-  if (adapter?.features.has('shader-f16')) tries.push(['webgpu', 'model_fp16.onnx', 49642442, 518]);
-  else if (adapter) tries.push(['webgpu', 'model.onnx', 99060839, 518]);
-  tries.push(['wasm', 'model_quantized.onnx', 27258801, 392]);
+  if (adapter?.features.has('shader-f16')) tries.push(['webgpu', 'model_fp16.onnx', 49642442, 518, 392, cores]);
+  else if (adapter) tries.push(['webgpu', 'model.onnx', 99060839, 518, 392, cores]);
+  tries.push(['wasm', 'model_quantized.onnx', 27258801, 392, 280, cores]);
+  if (cores > 1) tries.push(['wasm', 'model_quantized.onnx', 27258801, 392, 280, 1]);
   let last;
-  for (const [ep, file, size, side] of tries) {
+  for (const [ep, file, size, high, low, threads] of tries) {
     try {
+      if (threads !== cores) await load(threads, '?solo');
       const bytes = await getModel(file, size);
       status('Preparo il modello…');
       const s = await ort.InferenceSession.create(bytes, { executionProviders: [ep] });
-      const e = { s, ep, side, half: s.inputMetadata?.[0]?.type === 'float16' };
+      const e = { s, ep, high, low, threads, half: s.inputMetadata?.[0]?.type === 'float16' };
       const t = await infer(e, new Float32Array(3 * 70 * 70).fill(.3), 70, 70);
       if (!t.data.every(Number.isFinite)) throw new Error('risultato non valido');
       return e;
@@ -68,7 +90,7 @@ async function infer(e, x, w, h) {
 }
 const small = document.createElement('canvas'), sctx = small.getContext('2d', { willReadFrequently: true });
 async function depthOf(canvas) {
-  const k = engine.side / Math.max(canvas.width, canvas.height), r14 = v => Math.max(14, Math.round(v * k / 14) * 14);
+  const k = (fast() ? engine.low : engine.high) / Math.max(canvas.width, canvas.height), r14 = v => Math.max(14, Math.round(v * k / 14) * 14);
   const w = r14(canvas.width), h = r14(canvas.height), n = w * h;
   if (small.width !== w || small.height !== h) { small.width = w; small.height = h; }
   sctx.imageSmoothingQuality = 'high'; sctx.drawImage(canvas, 0, 0, w, h);
@@ -79,6 +101,55 @@ async function depthOf(canvas) {
   const d = await infer(engine, x, w, h), sorted = d.data.slice().sort();
   const lo = sorted[Math.floor(sorted.length * .01)], hi = Math.max(sorted[Math.floor(sorted.length * .99)], lo + 1.5);
   return { ...d, lo, hi, thumb };
+}
+// Miniatura in grigio, per misurare di quanto si sposta l'inquadratura.
+const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { willReadFrequently: true });
+function grayOf(canvas) {
+  const k = 96 / Math.max(canvas.width, canvas.height), w = Math.round(canvas.width * k), h = Math.round(canvas.height * k);
+  if (tiny.width !== w || tiny.height !== h) { tiny.width = w; tiny.height = h; }
+  tctx.drawImage(canvas, 0, 0, w, h);
+  const p = tctx.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
+  for (let i = 0; i < g.length; i++) g[i] = (p[4 * i] + 2 * p[4 * i + 1] + p[4 * i + 2]) / 4;
+  return { g, w, h };
+}
+// Spostamento (in frazioni di immagine) che porta A su B, e differenza residua.
+function motion(A, B, R = 10) {
+  const { w, h } = A, N = 2 * R + 1, cost = new Float32Array(N * N); let best = 0;
+  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+    let sum = 0, n = 0;
+    for (let y = Math.max(0, dy); y < Math.min(h, h + dy); y += 2) for (let x = Math.max(0, dx) + (y >> 1 & 1); x < Math.min(w, w + dx); x += 2) { sum += Math.abs(B.g[y * w + x] - A.g[(y - dy) * w + x - dx]); n++; }
+    const i = (dy + R) * N + dx + R; cost[i] = sum / n + .02 * Math.hypot(dx, dy); if (cost[i] < cost[best]) best = i;
+  }
+  const bx = best % N, by = best / N | 0;
+  const sub = (i, d, ok) => { if (!ok) return 0; const a = cost[i - d], c = cost[i + d], q = a + c - 2 * cost[i]; return q > 0 ? (a - c) / (2 * q) : 0; };
+  return { x: (bx - R + sub(best, 1, bx > 0 && bx < N - 1)) / w, y: (by - R + sub(best, N, by > 0 && by < N - 1)) / h, err: cost[best] };
+}
+// Profondità di un fotogramma intermedio: le due stime vicine, spostate con l'inquadratura e mescolate.
+function between(a, b, gray, t) {
+  const { w, h } = a, ma = motion(a.gray, gray), mb2 = b && motion(b.gray, gray), out = new Float32Array(w * h);
+  if (!b || mb2.err > 3 * ma.err + 12) t = 0; else if (ma.err > 3 * mb2.err + 12) t = 1; // cambio di scena
+  const at = (m, k) => { const sx = Math.round(m.x * w), sy = Math.round(m.y * h); return (x, y) => k.data[Math.min(h - 1, Math.max(0, y - sy)) * w + Math.min(w - 1, Math.max(0, x - sx))]; };
+  const fa = at(ma, a), fb = b && at(mb2, b);
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) out[i] = t === 0 ? fa(x, y) : t === 1 ? fb(x, y) : (1 - t) * fa(x, y) + t * fb(x, y);
+  return { w, h, data: out };
+}
+// Scorre il video e restituisce ogni fotogramma con la sua profondità tra 0 e 1.
+async function* depthFrames(step) {
+  let lo, hi, thumb, avg = 6, key = null, wait = [], i = 0;
+  const alpha = 1 - .88 ** step;
+  for await (const f of sink(step + 2).canvases()) {
+    if (stopped) return;
+    const gray = step > 1 ? grayOf(f.canvas) : null;
+    if (i++ % step) { wait.push({ f, gray }); continue; }
+    const d = await depthOf(f.canvas);
+    let diff = 0; if (thumb) { for (let j = 0; j < 400; j++) diff += Math.abs(d.thumb[j] - thumb[j]); diff /= 400; }
+    if (!thumb || (diff > 25 && diff > 3 * avg)) { lo = d.lo; hi = d.hi; } else { avg += .15 * (diff - avg); lo += alpha * (d.lo - lo); hi += alpha * (d.hi - hi); }
+    thumb = d.thumb;
+    const next = { w: d.w, h: d.h, gray, data: d.data.map(v => (v - lo) / (hi - lo)) };
+    for (let j = 0; j < wait.length; j++) yield [wait[j].f, between(key, next, wait[j].gray, (j + 1) / (wait.length + 1))];
+    wait = []; key = next; yield [f, next];
+  }
+  for (const q of wait) yield [q.f, between(key, null, q.gray, 0)];
 }
 // Normalizza, allarga di un pixel i bordi vicini e sfuma, per ridurre le sbavature.
 function depthMap(d, lo, hi) {
@@ -166,6 +237,7 @@ async function refresh() { // anteprima di un fotogramma
       again = false; const c = clip, r = rotation;
       $('tlab').textContent = clock($('time').value - clip.start);
       if (!engine) status('Carico il modello…'); await getEngine();
+      if (!modeChosen && (engine.ep === 'wasm' || matchMedia('(pointer: coarse)').matches)) document.querySelector('[value=fast]').checked = true;
       status('Preparo l’anteprima…');
       const f = await sink(0).getCanvas(+$('time').value); if (!f) throw new Error('fotogramma non leggibile');
       const t = performance.now(), d = await depthOf(f.canvas);
@@ -173,7 +245,7 @@ async function refresh() { // anteprima di un fotogramma
       engine.ms = performance.now() - t; preview = { canvas: f.canvas, map: depthMap(d, d.lo, d.hi) };
       draw(preview.canvas, preview.map, options());
     } while (again);
-    status(engine.ep === 'wasm' ? 'Anteprima pronta. Qui la scheda grafica non è utilizzabile: la conversione sarà lenta e un po’ meno precisa.' : 'Anteprima pronta. Guardala con gli occhialini.');
+    status(engine.ep === 'wasm' ? 'Anteprima pronta. Qui la scheda grafica non è utilizzabile: la conversione sarà più lenta.' : 'Anteprima pronta. Guardala con gli occhialini.');
     $('go').disabled = false;
   } catch (e) { console.error(e); status(''); fail(`Anteprima non riuscita: ${clean(e)}.`); }
   refreshing = false;
@@ -212,15 +284,10 @@ async function convert() {
     const audio = await addAudio(output);
     await output.start();
     const audioJob = audio ? audio() : Promise.resolve(); audioJob.catch(() => {});
-    let lo, hi, prev, avg = 6, n = 0;
-    for await (const f of sink(3).canvases()) {
+    let n = 0; const step = fast() ? Math.max(2, Math.min(6, Math.round(clip.fps / 10))) : 1;
+    for await (const [f, d] of depthFrames(step)) {
       if (stopped) break;
-      const d = await depthOf(f.canvas);
-      let diff = 0; if (prev) { for (let i = 0; i < 400; i++) diff += Math.abs(d.thumb[i] - prev[i]); diff /= 400; }
-      const cut = !prev || (diff > 25 && diff > 3 * avg);
-      if (cut) { lo = d.lo; hi = d.hi; } else { avg += .15 * (diff - avg); lo += .12 * (d.lo - lo); hi += .12 * (d.hi - hi); }
-      prev = d.thumb;
-      draw(f.canvas, depthMap(d, lo, hi), opt);
+      draw(f.canvas, depthMap(d, 0, 1), opt);
       await video.add(Math.max(0, f.timestamp - clip.start), f.duration);
       n++;
       const p = Math.min(1, (f.timestamp + f.duration - clip.start) / total), el = (performance.now() - t0) / 1000;
@@ -235,7 +302,7 @@ async function convert() {
     $('save').href = resultUrl; $('save').download = clip.file.name.replace(/\.[^.]+$/, '') + '_3D.mp4';
     $('save').hidden = $('edit').hidden = $('other').hidden = false; $('stop').hidden = true;
     status(`Video pronto: ${num(blob.size / 1e6)} MB, creato in ${clock((performance.now() - t0) / 1000)}.${audio === false ? ' L’audio non è stato copiato: formato non supportato.' : ''}`);
-    console.info('conversione', JSON.stringify({ n, w, h, ep: engine.ep, s: (performance.now() - t0) / 1000 }));
+    console.info('conversione', JSON.stringify({ n, w, h, ep: engine.ep, threads: engine.threads, step, s: (performance.now() - t0) / 1000 }));
   } catch (e) {
     console.error(e); stopped = true; try { await output?.cancel(); } catch {}
     showEditor(); status(''); fail(`Conversione non riuscita: ${clean(e)}.`);
@@ -250,9 +317,12 @@ addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('
 $('time').oninput = () => $('tlab').textContent = clock($('time').value - clip.start);
 $('time').onchange = refresh;
 for (const e of [...document.querySelectorAll('[name=str]'), $('swap')]) e.onchange = () => preview && draw(preview.canvas, preview.map, options());
+for (const e of document.querySelectorAll('[name=mode]')) e.onchange = () => { modeChosen = true; refresh(); };
 $('rot').onclick = () => { rotation = (rotation + 90) % 360; refresh(); };
 $('go').onclick = convert;
 $('stop').onclick = () => { stopped = true; $('stop').disabled = true; status('Annullo…'); };
 $('edit').onclick = () => { showEditor(); refresh(); };
 $('other').onclick = () => { loadId++; showEditor(); status(''); fail(''); $('work').hidden = true; $('drop').hidden = false; $('file').focus(); };
 addEventListener('beforeunload', e => { if (busy) e.preventDefault(); });
+
+export { depthFrames, engine, clip }; // per le prove
