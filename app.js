@@ -7,7 +7,7 @@ const num = (x, d = 1) => x.toLocaleString('it-IT', { maximumFractionDigits: d }
 const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const clean = e => e?.message || String(e);
 
-let mb, ort, engine, enginePromise, clip, rotation = 0, preview, busy = false, stopped = false, resultUrl, loadId = 0;
+let mb, ort, engine, enginePromise, clip, rotation = 0, preview, busy = false, stopped = false, resultUrl, saved = true, loadId = 0;
 
 function status(text, p) { $('status').textContent = text; $('bar').hidden = p === undefined; if (p !== undefined) $('bar').value = p; }
 function fail(text) { $('err').textContent = text; $('err').hidden = !text; }
@@ -175,10 +175,12 @@ function initGL() {
   gl.attachShader(p, sh(gl.VERTEX_SHADER, `#version 300 es
 out vec2 uv;void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=vec2(p.x,1.-p.y);gl_Position=vec4(p*2.-1.,0.,1.);}`));
   gl.attachShader(p, sh(gl.FRAGMENT_SHADER, `#version 300 es
-precision highp float;in vec2 uv;out vec4 o;uniform sampler2D frame,depth;uniform float strength,swap;
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D frame,depth;uniform float strength,swap,vivid;
 void main(){float dx=(texture(depth,uv).r-.55)*strength*.5*swap;
 vec3 l=texture(frame,uv-vec2(dx,0.)).rgb,r=texture(frame,uv+vec2(dx,0.)).rgb;
-// matrici di Dubois: riducono le immagini doppie con filtri rosso-ciano
+// colori fedeli: rosso da una vista, verde e blu dall'altra
+if(vivid>.5){o=vec4(l.r,r.g,r.b,1.);return;}
+// colori riposanti: matrici di Dubois, meno immagini doppie
 o=vec4(dot(l,vec3(.437,.449,.164))+dot(r,vec3(-.011,-.032,-.007)),
 dot(l,vec3(-.062,-.062,-.024))+dot(r,vec3(.377,.761,.009)),
 dot(l,vec3(-.048,-.050,-.017))+dot(r,vec3(-.026,-.093,1.234)),1.);}`));
@@ -195,10 +197,10 @@ function draw(canvas, map, opt) {
   gl.viewport(0, 0, view.width, view.height);
   gl.activeTexture(gl.TEXTURE0); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
   gl.activeTexture(gl.TEXTURE1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, map.w, map.h, 0, gl.RED, gl.UNSIGNED_BYTE, map.out);
-  gl.uniform1f(loc('strength'), opt.strength); gl.uniform1f(loc('swap'), opt.swap ? -1 : 1);
+  gl.uniform1f(loc('strength'), opt.strength); gl.uniform1f(loc('swap'), opt.swap ? -1 : 1); gl.uniform1f(loc('vivid'), opt.vivid ? 1 : 0);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
-const options = () => ({ strength: +document.querySelector('[name=str]:checked').value, swap: $('swap').checked });
+const options = () => ({ strength: +document.querySelector('[name=str]:checked').value, swap: $('swap').checked, vivid: document.querySelector('[name=col]:checked').value === 'vivid' });
 
 /* ---------- video ---------- */
 function outSize() { // lato lungo massimo 1920, dimensioni pari
@@ -251,9 +253,9 @@ async function refresh() { // anteprima di un fotogramma
   refreshing = false;
 }
 function showEditor() {
-  $('controls').hidden = false; view.hidden = false; $('result').hidden = true; $('result').removeAttribute('src');
+  $('controls').hidden = false; view.hidden = false; $('result').hidden = true; $('result').pause();
   for (const i of ['save', 'edit', 'stop']) $(i).hidden = true; $('other').hidden = false;
-  if (resultUrl) { URL.revokeObjectURL(resultUrl); resultUrl = null; }
+  $('last').hidden = !resultUrl; // il video già pronto resta scaricabile
 }
 
 async function addAudio(output) { // copia l'audio originale; se il formato non entra in MP4 lo ricodifica
@@ -297,9 +299,11 @@ async function convert() {
     if (stopped) { await output.cancel(); showEditor(); status('Conversione annullata.'); if (preview) draw(preview.canvas, preview.map, options()); return; }
     video.close(); await audioJob; status('Salvo il video…', 1); await output.finalize();
     const blob = new Blob([output.target.buffer], { type: 'video/mp4' });
-    resultUrl = URL.createObjectURL(blob);
+    if (resultUrl) URL.revokeObjectURL(resultUrl);
+    resultUrl = URL.createObjectURL(blob); saved = false;
     $('result').src = resultUrl; $('result').hidden = false; view.hidden = true;
     $('save').href = resultUrl; $('save').download = clip.file.name.replace(/\.[^.]+$/, '') + '_3D.mp4';
+    $('lastlink').href = resultUrl; $('lastlink').download = $('lastname').textContent = $('save').download; $('last').hidden = true;
     $('save').hidden = $('edit').hidden = $('other').hidden = false; $('stop').hidden = true;
     status(`Video pronto: ${num(blob.size / 1e6)} MB, creato in ${clock((performance.now() - t0) / 1000)}.${audio === false ? ' L’audio non è stato copiato: formato non supportato.' : ''}`);
     console.info('conversione', JSON.stringify({ n, w, h, ep: engine.ep, threads: engine.threads, step, s: (performance.now() - t0) / 1000 }));
@@ -316,13 +320,14 @@ addEventListener('dragleave', () => $('drop').classList.remove('over'));
 addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('over'); openFile(e.dataTransfer.files[0]); });
 $('time').oninput = () => $('tlab').textContent = clock($('time').value - clip.start);
 $('time').onchange = refresh;
-for (const e of [...document.querySelectorAll('[name=str]'), $('swap')]) e.onchange = () => preview && draw(preview.canvas, preview.map, options());
+for (const e of [...document.querySelectorAll('[name=str],[name=col]'), $('swap')]) e.onchange = () => preview && draw(preview.canvas, preview.map, options());
 for (const e of document.querySelectorAll('[name=mode]')) e.onchange = () => { modeChosen = true; refresh(); };
 $('rot').onclick = () => { rotation = (rotation + 90) % 360; refresh(); };
 $('go').onclick = convert;
 $('stop').onclick = () => { stopped = true; $('stop').disabled = true; status('Annullo…'); };
 $('edit').onclick = () => { showEditor(); refresh(); };
 $('other').onclick = () => { loadId++; showEditor(); status(''); fail(''); $('work').hidden = true; $('drop').hidden = false; $('file').focus(); };
-addEventListener('beforeunload', e => { if (busy) e.preventDefault(); });
+addEventListener('beforeunload', e => { if (busy || !saved) e.preventDefault(); });
+for (const i of ['save', 'lastlink']) $(i).addEventListener('click', () => { saved = true; });
 
 export { depthFrames, engine, clip }; // per le prove
